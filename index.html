@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Car Battery Guard</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --text:#e2e8f0; --muted:#94a3b8;
+          --ok:#16a34a; --warn:#d97706; --bad:#dc2626; --info:#2563eb; }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:16px; padding-top:max(16px, env(safe-area-inset-top));
+         background:var(--bg); color:var(--text);
+         font-family:-apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif; }
+  h1 { font-size:22px; margin:0 0 4px; }
+  .sub { color:var(--muted); font-size:13px; margin-bottom:14px; }
+  .card { background:var(--card); border-radius:16px; padding:16px; margin-bottom:12px; }
+  .label { color:var(--muted); font-size:13px; margin-bottom:8px; }
+  button { font-size:16px; font-weight:600; color:#fff; background:var(--info);
+           border:none; border-radius:12px; padding:14px; width:100%; }
+  button:disabled { opacity:.35; }
+  .state { font-size:28px; font-weight:800; text-align:center; padding:18px;
+           border-radius:14px; background:#334155; transition:background .3s; }
+  .volt { font-size:60px; font-weight:800; text-align:center; margin:14px 0; }
+  .volt small { font-size:24px; color:var(--muted); }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  .item { background:var(--bg); border-radius:12px; padding:12px; }
+  .item.full { grid-column:1 / 3; }
+  .item .k { color:var(--muted); font-size:12px; }
+  .item .v { font-size:20px; font-weight:700; margin-top:4px; }
+  .cmds { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  .cmds button { background:#475569; font-size:14px; padding:12px 6px; }
+  .row { display:flex; gap:8px; margin-top:8px; }
+  .row input { flex:1; min-width:0; font-size:16px; padding:12px; border:none; border-radius:12px; }
+  .row button { width:auto; padding:12px 18px; }
+  #log { font-family:ui-monospace, Menlo, monospace; font-size:12px; color:var(--muted);
+         white-space:pre-wrap; max-height:180px; overflow:auto; }
+</style>
+</head>
+<body>
+  <h1>🚗 Car Battery Guard</h1>
+  <div class="sub" id="connInfo">연결 안 됨</div>
+
+  <div class="card">
+    <button id="connectBtn" onclick="toggleConnect()">보드 연결하기</button>
+  </div>
+
+  <div class="card">
+    <div class="state" id="state">연결 안 됨</div>
+    <div class="volt" id="volt">--.--<small> V</small></div>
+    <div class="grid">
+      <div class="item"><div class="k">시동 (ACC)</div><div class="v" id="acc">-</div></div>
+      <div class="item"><div class="k">블랙박스 전원</div><div class="v" id="bb">-</div></div>
+      <div class="item"><div class="k">전원부 (PGOOD)</div><div class="v" id="pgood">-</div></div>
+      <div class="item"><div class="k">오류</div><div class="v" id="err">-</div></div>
+      <div class="item full"><div class="k">남은 시간</div><div class="v" id="rem">-</div></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="label">모의 시험 (MOCK 모드에서 동작)</div>
+    <div class="cmds">
+      <button class="needConn" onclick="sendCommand('v 12.6')">정상 전압 12.6V</button>
+      <button class="needConn" onclick="sendCommand('v 11.5')">저전압 11.5V</button>
+      <button class="needConn" onclick="sendCommand('acc on')">시동 ON</button>
+      <button class="needConn" onclick="sendCommand('acc off')">시동 OFF</button>
+      <button class="needConn" onclick="sendCommand('crank')">크랭킹</button>
+      <button class="needConn" onclick="sendCommand('dip 10.0 1500')">순간 강하</button>
+      <button class="needConn" onclick="sendCommand('pg fail')">PGOOD 이상</button>
+      <button class="needConn" onclick="sendCommand('pg ok')">PGOOD 정상</button>
+    </div>
+    <div class="row">
+      <input id="customCmd" placeholder="직접 입력 예) v 11.9"
+             autocapitalize="off" autocorrect="off" spellcheck="false">
+      <button class="needConn" onclick="sendCustom()">전송</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="label">수신 원본: <span id="raw">-</span></div>
+    <div id="log"></div>
+  </div>
+
+<script>
+  // ※ 펌웨어 CommManager.h 의 UUID와 반드시 같아야 함 (소문자)
+  const SERVICE_UUID = 'c8b10000-5a1e-4c7e-9b3a-6a1f0c2d0001';
+  const STATUS_UUID  = 'c8b10001-5a1e-4c7e-9b3a-6a1f0c2d0001';
+  const COMMAND_UUID = 'c8b10002-5a1e-4c7e-9b3a-6a1f0c2d0001';
+
+  const STATES = {
+    0: ['부팅 중',   '#64748b'],
+    1: ['정상',      'var(--ok)'],
+    2: ['차단 대기', 'var(--warn)'],
+    3: ['차단됨',    'var(--bad)'],
+    4: ['오류',      'var(--bad)']
+  };
+  const ERRORS = { 0: '없음', 1: 'PGOOD 이상', 2: '전압 센서 이상' };
+
+  let device = null, statusChr = null, commandChr = null;
+  let writeChain = Promise.resolve();   // 명령을 순서대로 하나씩 전송
+  const $ = id => document.getElementById(id);
+
+  function log(msg) {
+    const t = new Date().toLocaleTimeString('ko-KR', { hour12: false });
+    $('log').textContent = `[${t}] ${msg}\n` + $('log').textContent;
+  }
+
+  function setConnected(on) {
+    $('connectBtn').textContent = on ? '연결 끊기' : '보드 연결하기';
+    $('connectBtn').style.background = on ? '#475569' : 'var(--info)';
+    $('connInfo').textContent = on ? `연결됨: ${device.name || 'CarBatteryGuard'}` : '연결 안 됨';
+    document.querySelectorAll('.needConn').forEach(b => b.disabled = !on);
+  }
+
+  async function toggleConnect() {
+    if (device && device.gatt.connected) { device.gatt.disconnect(); return; }
+    await connect();
+  }
+
+  async function connect() {
+    if (!navigator.bluetooth) {
+      alert('이 브라우저는 블루투스를 지원하지 않습니다.\n아이폰에서는 "Bluefy" 앱으로 이 페이지를 열어주세요.');
+      return;
+    }
+    try {
+      log('기기 검색 중...');
+      device = await navigator.bluetooth.requestDevice({
+        filters: [{ services: [SERVICE_UUID] }, { namePrefix: 'CarBattery' }],
+        optionalServices: [SERVICE_UUID]
+      });
+      device.addEventListener('gattserverdisconnected', onDisconnected);
+
+      log('연결 중...');
+      const server  = await device.gatt.connect();
+      const service = await server.getPrimaryService(SERVICE_UUID);
+      statusChr  = await service.getCharacteristic(STATUS_UUID);
+      commandChr = await service.getCharacteristic(COMMAND_UUID);
+
+      statusChr.addEventListener('characteristicvaluechanged', e => handleStatus(e.target.value));
+      await statusChr.startNotifications();
+      handleStatus(await statusChr.readValue());
+
+      setConnected(true);
+      log('연결 완료');
+    } catch (err) {
+      log('연결 실패: ' + err.message);
+    }
+  }
+
+  function onDisconnected() {
+    setConnected(false);
+    $('state').textContent = '연결 안 됨';
+    $('state').style.background = '#334155';
+    log('연결이 끊어졌습니다');
+  }
+
+  function handleStatus(dataView) {
+    const text = new TextDecoder().decode(dataView).trim();
+    $('raw').textContent = text;
+    const p = text.split(',');
+    if (p.length < 7) { log('알 수 없는 데이터: ' + text); return; }
+
+    const [v, acc, pg, st, bb, er, rem] = p;
+    const s = parseInt(st), r = parseInt(rem);
+
+    $('volt').innerHTML = `${parseFloat(v).toFixed(2)}<small> V</small>`;
+
+    const [name, color] = STATES[s] || ['알 수 없음', '#334155'];
+    $('state').textContent = name;
+    $('state').style.background = color;
+
+    $('acc').textContent = acc === '1' ? 'ON (시동)' : 'OFF';
+    $('pgood').textContent = pg === '1' ? '정상' : '이상';
+    $('pgood').style.color = pg === '1' ? '' : 'var(--bad)';
+    $('bb').textContent = bb === '1' ? '공급 중' : '차단됨';
+    $('bb').style.color = bb === '1' ? '#4ade80' : '#f87171';
+    $('err').textContent = ERRORS[er] || er;
+
+    let remText = '-';
+    if (r > 0) {
+      if (s === 2)      remText = `차단까지 ${r}초`;
+      else if (s === 3) remText = `복귀까지 ${r}초`;
+      else              remText = `ACC OFF 유예 ${r}초`;
+    }
+    $('rem').textContent = remText;
+  }
+
+  function sendCommand(cmd) {
+    if (!commandChr || !device || !device.gatt.connected) { alert('먼저 보드를 연결하세요'); return; }
+    writeChain = writeChain
+      .then(() => commandChr.writeValue(new TextEncoder().encode(cmd)))
+      .then(() => log('명령 전송: ' + cmd))
+      .catch(err => log('전송 실패: ' + err.message));
+  }
+
+  function sendCustom() {
+    const c = $('customCmd').value.trim();
+    if (c) { sendCommand(c); $('customCmd').value = ''; }
+  }
+
+  setConnected(false);
+</script>
+</body>
+</html>
